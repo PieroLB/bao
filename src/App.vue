@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
+import Visage from './Visage.vue'
 import { demanderCapteurs, ecouterBercements, ecouterCouche, ecouterSecousses } from './gestes'
 import { enregistrer } from './bao-dashboard/src/telemetrie'
 
@@ -25,7 +26,7 @@ const EMOTIONS = {
 }
 type Emotion = keyof typeof EMOTIONS
 
-const etat = ref<'sommeil' | 'accueil' | Emotion>('sommeil')
+const etat = ref<'sommeil' | 'accueil' | 'respiration' | Emotion>('sommeil')
 const emotion = computed(() => (etat.value in EMOTIONS ? EMOTIONS[etat.value as Emotion] : null))
 const voix = new Audio()
 let dernierTap = 0
@@ -40,7 +41,6 @@ const progres = ref(0)
 const reussi = ref(false)
 const DUREE_BRAVO = 4000 // ms d'affichage du message « Bravo »
 const bravoVisible = ref(false)
-let minuterieBravo: ReturnType<typeof setTimeout> | undefined
 let arreterGeste = () => {}
 
 // iOS n'autorise le son qu'après un geste ; une fois `voix` lancé dans un geste,
@@ -73,10 +73,9 @@ function tap() {
   demanderEmotion()
 }
 
-// Endormir : coucher BAO écran contre la table quelques secondes.
-// ponytail: aucune exception tant que la cohérence cardiaque n'existe pas (ne pas dormir pendant l'exercice).
+// Endormir : coucher BAO écran contre la table quelques secondes. Jamais pendant l'exercice de respiration.
 ecouterCouche(() => {
-  if (etat.value === 'sommeil') return
+  if (etat.value === 'sommeil' || (etat.value === 'respiration' && phase.value !== 'fin')) return
   arreterGeste()
   etat.value = 'sommeil'
   dire('bonne-nuit')
@@ -116,12 +115,40 @@ function avancer() {
   arreterGeste()
   dire(`${etat.value}-bravo`)
   bravoVisible.value = true
-  clearTimeout(minuterieBravo)
-  minuterieBravo = setTimeout(() => (bravoVisible.value = false), DUREE_BRAVO)
+  // après le « Bravo », on enchaîne sur la cohérence cardiaque
+  const minuterie = setTimeout(commencerRespiration, DUREE_BRAVO)
+  arreterGeste = () => clearTimeout(minuterie)
 }
 
+// Cohérence cardiaque (US-07) : la lumière bleue grandit 3 s (inspire), diminue 3 s (expire).
+// Rythme 3 s / 3 s recommandé pour les 4-8 ans. CYCLES × 6 s = durée de la séance.
+const RESPIRATION = { invitation: 3000, inspire: 3000, expire: 3000, cycles: 10 } // 1 min
+const phase = ref<'invitation' | 'inspire' | 'expire' | 'fin'>('invitation')
+const cycle = ref(0)
+
+function commencerRespiration() {
+  arreterGeste()
+  etat.value = 'respiration'
+  phase.value = 'invitation'
+  cycle.value = 0
+  dire('respirons')
+  // tout le déroulé est programmé d'avance ; arreterGeste annule ce qui reste
+  const minuteries: ReturnType<typeof setTimeout>[] = []
+  const a = (ms: number, f: () => void) => minuteries.push(setTimeout(f, ms))
+  let t = RESPIRATION.invitation
+  for (let i = 1; i <= RESPIRATION.cycles; i++) {
+    a(t, () => ((phase.value = 'inspire'), (cycle.value = i)))
+    t += RESPIRATION.inspire
+    a(t, () => (phase.value = 'expire'))
+    t += RESPIRATION.expire
+  }
+  a(t, () => ((phase.value = 'fin'), dire('respiration-bravo')))
+  arreterGeste = () => minuteries.forEach(clearTimeout)
+}
+
+const TEXTE_RESPIRATION = { invitation: '« On respire ensemble ? »', inspire: 'Inspire…', expire: 'Souffle…', fin: '« Bravo ! »' }
+
 // Chaque geste démarre son écoute et renvoie la fonction pour l'arrêter.
-// ponytail: la cohérence cardiaque devra suivre chaque émotion (US-07), pas encore faite.
 const GESTES: Record<Emotion, () => () => void> = {
   // Colère : serrer (appui maintenu) et secouer. Une secousse sans serrer ne compte pas.
   colere: () => ecouterSecousses(() => serre.value && avancer()),
@@ -132,8 +159,11 @@ const GESTES: Record<Emotion, () => () => void> = {
   },
   // Tristesse : bercer BAO de gauche à droite.
   tristesse: () => ecouterBercements(avancer),
-  // Joie : BAO dit « Super ! », rien à faire.
-  joie: () => () => {},
+  // Joie : BAO dit « Super ! » (et le redit si on touche la bulle), puis on respire.
+  joie: () => {
+    const minuterie = setTimeout(commencerRespiration, DUREE_BRAVO)
+    return () => clearTimeout(minuterie)
+  },
 }
 
 const consigne = computed(() => {
@@ -146,7 +176,7 @@ const consigne = computed(() => {
 
 <template>
   <main
-    :class="[etat, { serre, reussi }]" @click="tap"
+    :class="[etat, etat === 'respiration' && phase, { serre, reussi }]" @click="tap"
     @touchstart="toucher" @touchend="toucher" @touchcancel="toucher" @contextmenu.prevent
     @pointerdown="souris($event, true)" @pointerup="souris($event, false)"
   >
@@ -164,15 +194,27 @@ const consigne = computed(() => {
     </template>
 
     <div v-else class="bulbe" :style="emotion && !reussi && { '--lumiere': emotion.couleur }" @click="toucherBulle" @touchend="toucherBulleTactile">
-      <span v-if="etat === 'sommeil'" class="dort">Tape deux fois<span class="zzz" aria-hidden="true">💤</span></span>
-      <span v-else-if="emotion" :key="sauts" class="visage" :class="{ saute: sauts }">{{ reussi ? '😌' : emotion.visage }}</span>
+      <span v-if="etat === 'sommeil'" class="endormi">
+        <Visage humeur="dort" />
+        Tape deux fois<span class="zzz" aria-hidden="true">💤</span>
+      </span>
+      <Visage v-else-if="etat === 'respiration'" humeur="calme" />
+      <span v-else-if="emotion" :key="sauts" :class="{ saute: sauts }">
+        <Visage :humeur="reussi ? 'calme' : (etat as Emotion)" />
+      </span>
     </div>
 
-    <button v-if="emotion" type="button" class="retour" aria-label="Retour" @click="demanderEmotion">←</button>
+    <button v-if="emotion || etat === 'respiration'" type="button" class="retour" aria-label="Retour" @click="demanderEmotion">←</button>
 
     <Transition name="fondu">
       <p v-if="bravoVisible && emotion" class="parole">« {{ emotion.bravo }} »</p>
     </Transition>
+    <template v-if="etat === 'respiration'">
+      <p class="parole">{{ TEXTE_RESPIRATION[phase] }}</p>
+      <span v-if="phase !== 'fin'" class="points" aria-hidden="true">
+        <span v-for="i in RESPIRATION.cycles" :key="i" :class="{ fait: i < cycle || (i === cycle && phase === 'expire') }" />
+      </span>
+    </template>
     <template v-if="emotion && !reussi">
       <p class="parole">« {{ emotion.parole }} »</p>
       <p v-if="emotion.objectif" class="consigne">
@@ -207,15 +249,21 @@ button { font-family: inherit; touch-action: none; }
   transition: background 1s, box-shadow 1s, transform .2s;
 }
 .serre .bulbe { transform: scale(.9); }
-.dort { display: flex; flex-direction: column; align-items: center; gap: 2cqmin; }
+/* BAO respire, même quand il dort (plus lentement) */
+.bulbe { animation: respire 4s ease-in-out infinite; }
+.sommeil .bulbe { animation-duration: 7s; }
+@keyframes respire { 50% { scale: 1.05; } }
+.endormi { display: flex; flex-direction: column; align-items: center; gap: 3cqmin; }
 .saute { animation: saut .4s; }
 @keyframes saut { 50% { transform: scale(1.25); } }
 .zzz { font-size: 12cqmin; }
 .fondu-leave-active { transition: opacity 1s; }
 .fondu-leave-to { opacity: 0; }
 .sommeil .bulbe { transition-duration: 3s; } /* la lumière s'éteint doucement */
+/* Respiration : lumière bleue qui grandit (inspire) et diminue (expire) */
+main.respiration .bulbe { --lumiere: #8fb8ff; animation: none; transform: scale(.6); transition: transform 3s ease-in-out, background 1s, box-shadow 1s; }
+main.respiration.inspire .bulbe, main.respiration.fin .bulbe { transform: scale(1); }
 main:not(.sommeil) .bulbe { background: var(--lumiere); box-shadow: 0 0 25cqmin var(--lumiere); }
-.bulbe .visage { font-size: 25cqmin; }
 .parole { font-size: 1.5rem; text-align: center; padding: 0 1.5rem; margin: 0; }
 .consigne { display: flex; flex-direction: column; align-items: center; gap: .8rem; margin: 0; opacity: .8; font-size: 1.2rem; }
 .points { display: flex; gap: .8rem; }
